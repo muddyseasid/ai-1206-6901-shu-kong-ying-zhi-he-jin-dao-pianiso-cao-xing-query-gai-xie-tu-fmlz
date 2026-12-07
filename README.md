@@ -24,6 +24,9 @@
    - 维护 SHA-256 哈希链审计台账，支持全链完整性校验、按 `config_hash` 绑定的凭证缓存以及临时文件 `fsync + os.replace` 原子 JSON 导出。
 8. **离线改写评测探针 (`carbide_eval_probe`)**
    - 计算 MRR、NDCG@k 与 Recall@k，针对无相关正例查询与全负样本评测桶提供零除安全保护与明确状态码。
+9. **发版准入、线上同路径评测与回滚召回守卫 (`release_gate`)**
+   - 在发版入口给出 `GO` / `CONDITIONAL_GO` / `NO_GO` 结论：别名成环时在 Tarjan 缩点 DAG 上校验在用牌号可达性，仅隔离 SCC 内部回边而不拖累正常俗称，丧失牌号出口即硬阻断；涂层窗口效期重叠时冲突规则不得进入生效版本；发版单写明候选/生效双哈希与逐条召回依据。
+   - 离线对齐评测强制走线上 `process_query` 同路径同 `config_hash`；固定输入召回快照在回滚恢复哈希后逐字段校验一致性。俗称明示的刀尖圆弧半径（`R0.4` / `刀尖0.8` / `0.4刀尖`）直接用于 ISO 半径码匹配。
 
 ## 目录结构
 
@@ -43,9 +46,10 @@ src/carbide_insert_query/
   ├── coating_compat_gate/
   ├── carbide_logit_cal/
   ├── tool_edition_vault/
+  ├── release_gate/
   ├── insert_audit_log/
   └── carbide_eval_probe/
-tests/                   # 8 个独立模块单测套件 + 端到端回归测试（unittest）
+tests/                   # 9 个独立模块单测套件 + 端到端回归测试（unittest）
 ```
 
 ## 快速运行
@@ -64,6 +68,22 @@ PYTHONPATH=src python3 -m carbide_insert_query.cli demo
 
 # 运行脏输入、环形别名、±500 logits、OOD 拒识与乐观锁冲突演示
 PYTHONPATH=src python3 -m carbide_insert_query.cli degraded
+
+# 发版准入：只评估不发布，输出 GO / CONDITIONAL_GO / NO_GO 结论与召回依据
+PYTHONPATH=src python3 -m carbide_insert_query.cli edition admit \
+  --edition-id ed-2026-12-v2 --payload-file sample_data/coating_editions_dirty.json
+
+# 准入后发布：CONDITIONAL_GO 自动发布隔离环边/剔除冲突规则后的净化生效载荷
+PYTHONPATH=src python3 -m carbide_insert_query.cli edition publish-admission \
+  --edition-id ed-2026-12-v2 --payload-file sample_data/coating_editions_dirty.json --expected-version 1
+
+# 线上同路径离线评测（与 process_query 同 config_hash，禁用凭证缓存）
+PYTHONPATH=src python3 -m carbide_insert_query.cli eval-aligned \
+  --file sample_data/pipeline_eval_cases.json
+
+# 回滚后固定输入召回一致性校验
+PYTHONPATH=src python3 -m carbide_insert_query.cli edition recall-verify \
+  --fixed-inputs-file sample_data/recall_fixed_inputs.json
 ```
 
 ### 启动 HTTP API 服务

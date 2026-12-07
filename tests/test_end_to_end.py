@@ -216,6 +216,118 @@ class TestEndToEndCarbidePipeline(unittest.TestCase):
         not_found_code, _ = self.router.dispatch("GET", "/api/unknown/endpoint")
         self.assertEqual(not_found_code, 404)
 
+    def test_release_admission_aligned_eval_and_rollback_recall_flow(self) -> None:
+        sample_ed_path = self.pipeline.project_root / "sample_data" / "coating_editions_dirty.json"
+        cyclic_payload = json.loads(sample_ed_path.read_text(encoding="utf-8"))["cyclic_edition"]
+
+        # Admission only: cyclic but every SCC retains an in-use grade exit -> CONDITIONAL_GO.
+        admit_code, admit = self.router.dispatch(
+            "POST",
+            "/api/editions/admit",
+            {"edition_id": "ed-admit-e2e", "payload": cyclic_payload},
+        )
+        self.assertEqual(admit_code, 200)
+        self.assertEqual(admit["decision"], "CONDITIONAL_GO")
+        self.assertTrue(admit["recall_basis"])
+        self.assertGreaterEqual(admit["removed_alias_edge_count"], 1)
+
+        # Baseline fixed-input recall captured before the change.
+        fixed_inputs = [
+            {
+                "request_id": "e2e-fixed-1",
+                "raw_query": "80度菱形 0.4刀尖 精车",
+                "cut_mode": "CONTINUOUS",
+                "eval_time_utc": "2026-06-15T00:00:00Z",
+            }
+        ]
+        cap_code, cap = self.router.dispatch(
+            "POST", "/api/editions/recall/verify", {"fixed_inputs": fixed_inputs}
+        )
+        self.assertEqual(cap_code, 200)
+        self.assertEqual(cap["snapshots"][0]["nose_radius_mm"], 0.4)
+        baseline_snapshots = cap["snapshots"]
+
+        # Publish the sanitized effective edition through the admission entry.
+        pub_code, pub = self.router.dispatch(
+            "POST",
+            "/api/editions/publish-admission",
+            {
+                "edition_id": "ed-cond-e2e",
+                "payload": cyclic_payload,
+                "expected_version": 1,
+            },
+        )
+        self.assertEqual(pub_code, 201)
+        self.assertEqual(pub["published_payload_source"], "EFFECTIVE_SANITIZED")
+        active = self.pipeline.vault.get_edition("ed-cond-e2e")
+        self.assertEqual(active.config_hash, pub["applied_config_hash"])
+
+        # Aligned offline eval reuses the online pipeline and the active config_hash.
+        eval_code, aligned = self.router.dispatch(
+            "POST",
+            "/api/eval/aligned",
+            {
+                "cases": [
+                    {
+                        "query_id": "e2e-align-1",
+                        "raw_query": "CNMG120408-PM 黄皮",
+                        "cut_mode": "CONTINUOUS",
+                        "eval_time_utc": "2026-06-15T00:00:00Z",
+                        "candidate_logits": {
+                            "CNMG120408-PM::GC4325": 4.0,
+                            "CNMG120408-PM::GC1125": 1.0,
+                        },
+                        "relevance": {"CNMG120408-PM::GC4325": 3},
+                    }
+                ]
+            },
+        )
+        self.assertEqual(eval_code, 200)
+        self.assertTrue(aligned["pipeline_aligned"])
+        self.assertEqual(aligned["config_hash"], active.config_hash)
+
+        # Roll back and confirm fixed-input recall reproduces the pre-change baseline.
+        rb_code, rb = self.router.dispatch(
+            "POST",
+            "/api/editions/rollback",
+            {
+                "target_edition_id": "ed-2026-12-base",
+                "expected_version": 2,
+                "reason": "E2E_RECALL_GUARD",
+            },
+        )
+        self.assertEqual(rb_code, 200)
+        verify_code, verify = self.router.dispatch(
+            "POST",
+            "/api/editions/recall/verify",
+            {"baseline_snapshots": baseline_snapshots},
+        )
+        self.assertEqual(verify_code, 200)
+        self.assertTrue(verify["consistent"])
+        self.assertEqual(verify["mismatch_count"], 0)
+
+    def test_no_go_admission_returns_http_422(self) -> None:
+        dead_payload = {
+            "alias_edges": [
+                {"src": "俗称A", "dst": "俗称B"},
+                {"src": "俗称B", "dst": "俗称A"},
+            ],
+            "grade_profiles": {"GC1125": {"coating_class": "PVD_ALTIN"}},
+            "gate_windows": [],
+        }
+        code, resp = self.router.dispatch(
+            "POST",
+            "/api/editions/publish-admission",
+            {
+                "edition_id": "ed-no-go-e2e",
+                "payload": dead_payload,
+                "expected_version": 1,
+            },
+        )
+        self.assertEqual(code, 422)
+        self.assertEqual(resp["error"], "RELEASE_ADMISSION_BLOCKED")
+        self.assertIn("ALIAS_CYCLE_GRADE_UNREACHABLE", resp["reason_codes"])
+
 
 if __name__ == "__main__":
     unittest.main()

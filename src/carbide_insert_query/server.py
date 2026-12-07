@@ -15,6 +15,7 @@ from carbide_insert_query.coating_compat_gate import CoatingGateError
 from carbide_insert_query.insert_audit_log import AuditDecisionStatus
 from carbide_insert_query.insert_query_lexer import LexerError
 from carbide_insert_query.pipeline import CarbideQueryPipeline
+from carbide_insert_query.release_gate import ReleaseAdmissionError
 from carbide_insert_query.tool_edition_vault import (
     EditionNotFoundError,
     InvalidCanaryRatioError,
@@ -28,12 +29,16 @@ ROUTE_MANIFEST = [
     {"method": "POST", "path": "/api/geometry/normalize", "summary": "Normalize ISO 1832 insert geometry"},
     {"method": "POST", "path": "/api/coating/check", "summary": "Check brittle coating compatibility and UTC window"},
     {"method": "GET", "path": "/api/editions/state", "summary": "Read active/canary edition state and invalidation log"},
+    {"method": "POST", "path": "/api/editions/admit", "summary": "Release admission go/no-go ticket with recall basis"},
     {"method": "POST", "path": "/api/editions/publish", "summary": "Publish dictionary edition with optimistic lock"},
+    {"method": "POST", "path": "/api/editions/publish-admission", "summary": "Admit then publish sanitized effective edition"},
     {"method": "POST", "path": "/api/editions/canary", "summary": "Start or adjust canary rollout ratio"},
     {"method": "POST", "path": "/api/editions/rollback", "summary": "Roll back active edition and clear caches"},
+    {"method": "POST", "path": "/api/editions/recall/verify", "summary": "Verify fixed-input recall consistency after rollback"},
     {"method": "GET", "path": "/api/audit/receipts", "summary": "List audit receipts and chain verification"},
     {"method": "POST", "path": "/api/audit/export", "summary": "Atomically export audit receipts JSON"},
     {"method": "POST", "path": "/api/eval/probe", "summary": "Evaluate offline MRR and NDCG@k metrics"},
+    {"method": "POST", "path": "/api/eval/aligned", "summary": "Offline eval via the identical online rewrite pipeline/config"},
 ]
 
 
@@ -118,6 +123,34 @@ class CarbideRouter:
                 )
                 return int(HTTPStatus.CREATED), res
 
+            if verb == "POST" and path == "/api/editions/admit":
+                ticket = self.pipeline.admit_release(
+                    edition_id=str(body["edition_id"]),
+                    payload=dict(body["payload"]),
+                )
+                return int(HTTPStatus.OK), ticket.to_dict()
+
+            if verb == "POST" and path == "/api/editions/publish-admission":
+                res = self.pipeline.publish_with_admission(
+                    edition_id=str(body["edition_id"]),
+                    payload=dict(body["payload"]),
+                    expected_version=int(body["expected_version"]),
+                    description=str(body.get("description", "")),
+                    activate=bool(body.get("activate", True)),
+                    use_effective_payload=bool(body.get("use_effective_payload", True)),
+                    force=bool(body.get("force", False)),
+                )
+                return int(HTTPStatus.CREATED), res
+
+            if verb == "POST" and path == "/api/editions/recall/verify":
+                baseline = list(body.get("baseline_snapshots", []))
+                if body.get("fixed_inputs"):
+                    baseline = self.pipeline.capture_recall_snapshots(
+                        list(body["fixed_inputs"])
+                    )
+                report = self.pipeline.verify_rollback_recall(baseline)
+                return int(HTTPStatus.OK), report
+
             if verb == "POST" and path == "/api/editions/canary":
                 res = self.pipeline.start_canary_rollout(
                     canary_edition_id=str(body["canary_edition_id"]),
@@ -164,8 +197,24 @@ class CarbideRouter:
                 report = self.pipeline.evaluate_cases(cases, k=int(k) if k is not None else None)
                 return int(HTTPStatus.OK), report.to_dict()
 
+            if verb == "POST" and path == "/api/eval/aligned":
+                cases = list(body.get("cases", []))
+                k = body.get("k")
+                report = self.pipeline.evaluate_aligned_cases(
+                    cases,
+                    k=int(k) if k is not None else None,
+                    edition_id=body.get("edition_id"),
+                )
+                return int(HTTPStatus.OK), report
+
             return int(HTTPStatus.NOT_FOUND), {"error": "NOT_FOUND", "path": path}
 
+        except ReleaseAdmissionError as exc:
+            return int(HTTPStatus.UNPROCESSABLE_ENTITY), {
+                "error": "RELEASE_ADMISSION_BLOCKED",
+                "reason_codes": list(exc.reason_codes),
+                "detail": str(exc),
+            }
         except StaleEditionCommitError as exc:
             return int(HTTPStatus.CONFLICT), {"error": "STALE_VERSION", "detail": str(exc)}
         except EditionNotFoundError as exc:

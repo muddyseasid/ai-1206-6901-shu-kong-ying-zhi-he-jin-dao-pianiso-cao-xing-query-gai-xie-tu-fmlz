@@ -23,6 +23,13 @@ from carbide_insert_query.insert_query_lexer import (
     LexerConfig,
     TokenCategory,
 )
+from carbide_insert_query.release_gate import (
+    AdmissionDecision,
+    AlignedOfflineEvalService,
+    RecallGuardService,
+    ReleaseAdmissionTicket,
+    ReleaseGateService,
+)
 from carbide_insert_query.tool_edition_vault import ToolEditionVaultService
 from carbide_insert_query.wal_store import WALConnectionManager, utc_now_iso
 
@@ -79,6 +86,10 @@ class CarbideQueryPipeline:
         self.eval_probe = CarbideEvalProbeService(
             default_k=int(self.policy.get("eval", {}).get("default_k", 5))
         )
+        # Release admission gate shares the exact alias DAG service used by online rewrites.
+        self.release_gate = ReleaseGateService(alias_dag=self.alias_dag)
+        self.recall_guard = RecallGuardService(self)
+        self.aligned_eval = AlignedOfflineEvalService(self)
 
         # Wire cross-module cache invalidation targets to tool_edition_vault
         self.vault.register_cache_target("grade_alias_dag", self.alias_dag)
@@ -285,6 +296,93 @@ class CarbideQueryPipeline:
             "invalidation_event": event.to_dict() if event else None,
             "state": self.vault.get_state().to_dict(),
         }
+
+    def admit_release(
+        self,
+        edition_id: str,
+        payload: dict[str, Any],
+    ) -> ReleaseAdmissionTicket:
+        """Run the release admission gate and return the go/no-go ticket without publishing."""
+        return self.release_gate.evaluate_release(edition_id=edition_id, payload=payload)
+
+    def publish_with_admission(
+        self,
+        edition_id: str,
+        payload: dict[str, Any],
+        expected_version: int,
+        description: str = "",
+        activate: bool = True,
+        use_effective_payload: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Admit then publish.
+
+        GO: raw candidate payload is published as-is.
+        CONDITIONAL_GO: by default the sanitized effective payload (cycles edge-quarantined,
+        conflicting window rules removed) is published so no conflicting rule enters the edition.
+        NO_GO: raises ReleaseAdmissionError unless ``force`` is explicitly set.
+        """
+        ticket = self.admit_release(edition_id=edition_id, payload=payload)
+        if ticket.decision is AdmissionDecision.NO_GO and not force:
+            self.release_gate.enforce_publishable(ticket)
+
+        if use_effective_payload and ticket.decision is AdmissionDecision.CONDITIONAL_GO:
+            publish_payload = ticket.effective_payload
+            applied_config_hash = ticket.effective_config_hash
+        else:
+            publish_payload = payload
+            applied_config_hash = ticket.candidate_config_hash
+
+        publish_result = self.publish_and_invalidate(
+            edition_id=edition_id,
+            payload=publish_payload,
+            expected_version=expected_version,
+            description=description,
+            activate=activate,
+        )
+        publish_result["admission_ticket"] = ticket.to_dict()
+        publish_result["applied_config_hash"] = applied_config_hash
+        publish_result["published_payload_source"] = (
+            "EFFECTIVE_SANITIZED" if publish_payload is not payload else "RAW_CANDIDATE"
+        )
+        return publish_result
+
+    def evaluate_aligned_cases(
+        self,
+        cases: list[dict[str, Any]],
+        k: int | None = None,
+        edition_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Offline eval executed through the identical online process_query path/config_hash."""
+        report = self.aligned_eval.evaluate_aligned(cases=cases, k=k, edition_id=edition_id)
+        return report.to_dict()
+
+    def capture_recall_snapshots(self, fixed_inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Freeze fixed-input recall outputs for later rollback consistency verification."""
+        return [s.to_dict() for s in self.recall_guard.capture_many(fixed_inputs)]
+
+    def verify_rollback_recall(
+        self, baseline_snapshots: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Re-run fixed inputs after rollback and assert recall equals the pre-change baseline."""
+        from carbide_insert_query.release_gate.contracts import RecallSnapshot
+
+        snapshots = [
+            RecallSnapshot(
+                request_id=str(item["request_id"]),
+                raw_query=str(item["raw_query"]),
+                config_hash=str(item["config_hash"]),
+                edition_id=str(item["edition_id"]),
+                canonical_targets=tuple(item.get("canonical_targets", [])),
+                top_candidate=item.get("top_candidate"),
+                decision_status=str(item["decision_status"]),
+                blocked_reason=str(item["blocked_reason"]),
+                nose_radius_mm=item.get("nose_radius_mm"),
+            )
+            for item in baseline_snapshots
+        ]
+        report = self.recall_guard.verify_rollback_consistency(snapshots)
+        return report.to_dict()
 
     def start_canary_rollout(
         self,

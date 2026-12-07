@@ -107,7 +107,10 @@ ISO_FULL_PATTERN = re.compile(
     re.IGNORECASE,
 )
 ISO_PREFIX_ONLY = re.compile(r"^([CDRSTVW])([BNCEP])([EGKMU])([AGMNTW])$", re.IGNORECASE)
-SLANG_RADIUS_RE = re.compile(r"(?:R|r|刀尖)\s*([0-2](?:\.\d{1,2})?)")
+# Shop-floor nose radius slang, accepting both "R0.8 / 刀尖0.8" and "0.8刀尖" orderings.
+SLANG_RADIUS_RE = re.compile(
+    r"(?:(?:R|r|刀尖)\s*([0-2](?:\.\d{1,2})?))|(?:([0-2](?:\.\d{1,2})?)\s*刀尖)"
+)
 
 
 class ChipbreakerNormService:
@@ -153,7 +156,8 @@ class ChipbreakerNormService:
 
         rad_match = SLANG_RADIUS_RE.search(text)
         if rad_match:
-            nose_radius = float(rad_match.group(1))
+            # Either the "R/刀尖 + number" group or the "number + 刀尖" group captures the radius.
+            nose_radius = float(rad_match.group(1) or rad_match.group(2))
             matched.append(rad_match.group(0))
 
         return SlangGeometryHint(
@@ -238,6 +242,20 @@ class ChipbreakerNormService:
             warnings=tuple(warnings),
         )
 
+    def _radius_to_code(self, radius_mm: float) -> str:
+        """Map an explicit shop-slang nose radius (mm) to its ISO two-digit radius code."""
+        return f"{int(round(radius_mm * 10)):02d}"
+
+    def _duty_chip_suffix(self, duty: ChipbreakerDuty | None) -> str:
+        """Resolve the chipbreaker suffix implied by an explicit shop-slang duty class."""
+        if duty == ChipbreakerDuty.FINISHING:
+            return "-MF"
+        if duty in {ChipbreakerDuty.ROUGHING, ChipbreakerDuty.HEAVY_ROUGHING}:
+            return "-PR"
+        if duty == ChipbreakerDuty.MEDIUM:
+            return "-PM"
+        return "-PM"
+
     def normalize_from_tokens(
         self,
         tokens: Sequence[LexedToken],
@@ -261,20 +279,19 @@ class ChipbreakerNormService:
                 ]
                 radius_code = "08"
                 if slang_hint.nose_radius_mm is not None:
-                    radius_code = f"{int(round(slang_hint.nose_radius_mm * 10)):02d}"
-                chip_suffix = "-PM"
-                if slang_hint.duty_class == ChipbreakerDuty.FINISHING:
-                    chip_suffix = "-MF"
-                elif slang_hint.duty_class == ChipbreakerDuty.ROUGHING:
-                    chip_suffix = "-PR"
+                    radius_code = self._radius_to_code(slang_hint.nose_radius_mm)
+                chip_suffix = self._duty_chip_suffix(slang_hint.duty_class)
                 synthesized = f"{shape}{clearance}{tol}{clamp}{default_size}04{radius_code}{chip_suffix}"
                 spec = self.normalize_iso_code(synthesized)
+                warnings = list(spec.warnings) + ["SYNTHESIZED_SIZE_DEFAULT"]
+                if slang_hint.nose_radius_mm is not None:
+                    warnings.append("SLANG_NOSE_RADIUS_APPLIED")
                 return (
                     NormalizedInsertSpec(
                         **{
                             **spec.__dict__,
                             "source_kind": "ISO_PREFIX_SYNTHESIZED",
-                            "warnings": spec.warnings + ("SYNTHESIZED_SIZE_DEFAULT",),
+                            "warnings": tuple(warnings),
                         }
                     ),
                     slang_hint,
@@ -284,12 +301,26 @@ class ChipbreakerNormService:
             default_map = {"C": "CNMG120408-PM", "W": "WNMG080408-PM", "D": "DNMG150608-PM", "V": "VNMG160404-MF"}
             base = default_map.get(slang_hint.shape_code, "CNMG120408-PM")
             spec = self.normalize_iso_code(base)
+            # Shop slang alone: the explicitly written nose radius and duty MUST drive matching.
+            if slang_hint.nose_radius_mm is not None:
+                radius_code = self._radius_to_code(slang_hint.nose_radius_mm)
+                chip_suffix = self._duty_chip_suffix(slang_hint.duty_class)
+                rebuilt = f"{spec.canonical_code.split('-', 1)[0][:-2]}{radius_code}{chip_suffix}"
+                spec = self.normalize_iso_code(rebuilt)
+            elif slang_hint.duty_class is not None:
+                prefix = spec.canonical_code.split("-", 1)[0]
+                spec = self.normalize_iso_code(
+                    f"{prefix}{self._duty_chip_suffix(slang_hint.duty_class)}"
+                )
+            warnings = list(spec.warnings) + ["INFERRED_FROM_SHOP_SLANG"]
+            if slang_hint.nose_radius_mm is not None:
+                warnings.append("SLANG_NOSE_RADIUS_APPLIED")
             return (
                 NormalizedInsertSpec(
                     **{
                         **spec.__dict__,
                         "source_kind": "SLANG_INFERRED",
-                        "warnings": spec.warnings + ("INFERRED_FROM_SHOP_SLANG",),
+                        "warnings": tuple(warnings),
                     }
                 ),
                 slang_hint,

@@ -43,6 +43,23 @@
 - `EMPTY_PREDICTIONS`：模型输出为空但存在正相关文档，记零命中。
 - `ALL_NEGATIVE_BUCKET`：整切片均无正相关样本，`valid_query_count == 0`，整体返回 `ALL_NEGATIVE_BUCKET` 与假阳性计数。
 
+### 1.9 发版准入结论与召回依据 (`ReleaseAdmissionTicket`)
+- 准入结论三态：`GO`（无环无冲突，原载荷原样放行）、`CONDITIONAL_GO`（隔离后使用净化载荷放行）、`NO_GO`（硬阻断，整版暂缓，`enforce_publishable` 抛 `ReleaseAdmissionError`，HTTP 映射 422）。
+- 别名成环：Tarjan SCC 缩点后在**缩点 DAG** 上判定代表元可达的在用牌号（取自 `grade_profiles` 键集合）。环内成员经代表元仍可到达至少一个在用牌号 => 仅隔离 SCC 内部回边并记 `ALIAS_CYCLE_QUARANTINED`；任一成员丧失全部在用牌号出口 => `ALIAS_CYCLE_GRADE_UNREACHABLE` 硬阻断，避免隔离环路漏掉在用牌号。
+- 隔离粒度：仅剔除 SCC 内部边（`broken_edges`），环外正常俗称边与通向牌号的出口边一律保留，不拖累正常俗称。
+- 涂层规则效期重叠：同 `(coating_class, cut_mode)` 半开区间 `[start, end)` 相交即记 `GATE_WINDOW_OVERLAP_CONFLICT`，冲突规则按确定性规则（保留较小 `rule_id`）从生效版本剔除，冲突规则不得进入生效版本；缺失时区或 `end <= start` 记 `INVALID_GATE_WINDOW:*` 硬阻断。相邻 `[T1,T2)`、`[T2,T3)` 不算冲突。
+- 召回依据 `recall_basis`：写清候选/生效双 `config_hash`、在用牌号集合、SCC 数、隔离边数、剔除规则数、每环成员与可达牌号、每对冲突规则，作为发版单召回凭证。
+- 净化载荷 `effective_payload` 单独计算 `effective_config_hash`；`CONDITIONAL_GO` 默认发布净化载荷，`GO` 时候选与生效哈希相同。
+
+### 1.10 线上同路径离线评测 (`OfflineEvalAlignmentReport`)
+- 离线评测必须调用与线上完全一致的 `CarbideQueryPipeline.process_query`（同一词法清洗、SCC 改写树、涂层门控、校准与 `config_hash`），并以 `use_receipt_cache=False` 强制重算，禁止使用离线独立改写结果。
+- 报告输出 `online_code_path`、`pipeline_aligned`（全部样本同一 `config_hash` 且无缓存命中）、逐样本预测与 MRR/NDCG 探针结果。
+
+### 1.11 回滚召回一致性 (`RecallConsistencyReport`)
+- 固定输入快照 `RecallSnapshot` 冻结 `canonical_targets`、`top_candidate`、`decision_status`、`blocked_reason`、`nose_radius_mm` 并绑定 `config_hash`。
+- 回滚后对同一批固定输入重放，逐字段比对；仅当回滚后 `config_hash` 恢复为基线且全部比对字段一致时 `consistent = True`。
+- 仅俗称输入时，明示的刀尖圆弧半径（支持 `R0.4`、`刀尖0.8`、`0.4刀尖` 三种写法）必须用于 ISO 半径码匹配，并在快照中回显 `nose_radius_mm`。
+
 ## 2. HTTP JSON API 契约
 - `GET /healthz`：服务存活与当前词典 `active_version` / `config_hash`。
 - `GET /routes`：路由表与方法清单。
@@ -50,9 +67,13 @@
 - `POST /api/geometry/normalize`：单独执行 ISO 槽型物理规约。
 - `POST /api/coating/check`：单独执行脆性涂层与半开时间窗校验。
 - `GET /api/editions/state`：查询当前主版本、灰度版本与失效日志。
-- `POST /api/editions/publish`：乐观锁发布新词典版本。
+- `POST /api/editions/admit`：只评估不发布，返回发版准入 `GO` / `CONDITIONAL_GO` / `NO_GO` 结论与召回依据。
+- `POST /api/editions/publish`：乐观锁发布新词典版本（不经过准入净化，保持原始入口）。
+- `POST /api/editions/publish-admission`：先准入后发布；`CONDITIONAL_GO` 默认发布净化生效载荷，`NO_GO` 返回 HTTP 422（`RELEASE_ADMISSION_BLOCKED`），`force=true` 可显式强制。
 - `POST /api/editions/canary`：启停或调整灰度比例。
 - `POST /api/editions/rollback`：回滚至历史版本。
+- `POST /api/editions/recall/verify`：对固定输入采集召回快照或校验回滚后召回一致性。
 - `GET /api/audit/receipts`：查询凭证列表与哈希链校验结果。
 - `POST /api/audit/export`：原子导出 JSON 凭证包。
 - `POST /api/eval/probe`：运行离线 MRR / NDCG@k 评测探针。
+- `POST /api/eval/aligned`：经线上同路径 `process_query` 与同一 `config_hash` 产出预测后再评测。

@@ -49,6 +49,31 @@ def build_parser() -> argparse.ArgumentParser:
     ed_pub.add_argument("--expected-version", type=int, required=True)
     ed_pub.add_argument("--description", default="")
 
+    ed_admit = ed_sub.add_parser("admit", help="Evaluate release admission go/no-go ticket")
+    ed_admit.add_argument("--edition-id", required=True)
+    ed_admit.add_argument("--payload-file", required=True)
+
+    ed_pubadm = ed_sub.add_parser(
+        "publish-admission",
+        help="Admit then publish the sanitized effective edition (cycle/conflict isolated)",
+    )
+    ed_pubadm.add_argument("--edition-id", required=True)
+    ed_pubadm.add_argument("--payload-file", required=True)
+    ed_pubadm.add_argument("--expected-version", type=int, required=True)
+    ed_pubadm.add_argument("--description", default="")
+    ed_pubadm.add_argument(
+        "--raw",
+        action="store_true",
+        help="Publish the raw candidate payload instead of the sanitized effective payload",
+    )
+    ed_pubadm.add_argument("--force", action="store_true", help="Force past a NO_GO admission")
+
+    ed_recall = ed_sub.add_parser(
+        "recall-verify",
+        help="Capture fixed-input recall, then verify consistency after a rollback",
+    )
+    ed_recall.add_argument("--fixed-inputs-file", required=True)
+
     ed_can = ed_sub.add_parser("canary", help="Set canary rollout edition and traffic ratio")
     ed_can.add_argument("--edition-id", required=True)
     ed_can.add_argument("--ratio", type=float, required=True)
@@ -62,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     ev = subparsers.add_parser("eval", help="Run offline MRR / NDCG@k probe on an eval JSON file")
     ev.add_argument("--file", default=None, help="Path to evaluation JSON file")
     ev.add_argument("--k", type=int, default=5, help="Ranking cutoff k")
+
+    eva = subparsers.add_parser(
+        "eval-aligned",
+        help="Offline eval driven through the identical online process_query rewrite path",
+    )
+    eva.add_argument("--file", required=True, help="JSON file with pipeline eval cases")
+    eva.add_argument("--k", type=int, default=5, help="Ranking cutoff k")
 
     au = subparsers.add_parser("audit", help="Verify audit hash chain or export atomic JSON bundle")
     au.add_argument("--verify", action="store_true", help="Verify SHA-256 chain integrity")
@@ -126,6 +158,32 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0
+        if args.edition_action == "admit":
+            raw_payload = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
+            payload = raw_payload.get("cyclic_edition", raw_payload)
+            ticket = pipeline.admit_release(edition_id=args.edition_id, payload=payload)
+            _print_json(ticket.to_dict())
+            return 0 if ticket.decision.value != "NO_GO" else 2
+        if args.edition_action == "publish-admission":
+            raw_payload = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
+            payload = raw_payload.get("cyclic_edition", raw_payload)
+            _print_json(
+                pipeline.publish_with_admission(
+                    edition_id=args.edition_id,
+                    payload=payload,
+                    expected_version=args.expected_version,
+                    description=args.description,
+                    use_effective_payload=not args.raw,
+                    force=args.force,
+                )
+            )
+            return 0
+        if args.edition_action == "recall-verify":
+            fixed_doc = json.loads(Path(args.fixed_inputs_file).read_text(encoding="utf-8"))
+            fixed_inputs = fixed_doc.get("fixed_inputs", fixed_doc)
+            snapshots = pipeline.capture_recall_snapshots(fixed_inputs)
+            _print_json(pipeline.verify_rollback_recall(snapshots))
+            return 0
         if args.edition_action == "canary":
             _print_json(
                 pipeline.start_canary_rollout(
@@ -151,6 +209,12 @@ def main(argv: list[str] | None = None) -> int:
         cases = doc.get("mixed_cases") or doc.get("cases") or []
         report = pipeline.evaluate_cases(cases, k=args.k)
         _print_json(report.to_dict())
+        return 0
+
+    if args.command == "eval-aligned":
+        eval_doc = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        cases = eval_doc.get("pipeline_cases") or eval_doc.get("cases") or []
+        _print_json(pipeline.evaluate_aligned_cases(cases, k=args.k))
         return 0
 
     if args.command == "audit":

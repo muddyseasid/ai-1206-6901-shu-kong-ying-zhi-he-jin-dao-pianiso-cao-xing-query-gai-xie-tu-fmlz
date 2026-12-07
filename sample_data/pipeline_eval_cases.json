@@ -1,0 +1,50 @@
+{
+  "description": "与线上 process_query 同路径同 config_hash 的离线改写评测样例（含俗称刀尖半径与空相关集）",
+  "pipeline_cases": [
+    {
+      "query_id": "pipe-iso-01",
+      "bucket": "iso_exact",
+      "raw_query": "CNMG120408-PM 通用半精槽 黄皮 钢件",
+      "cut_mode": "CONTINUOUS",
+      "workpiece_group": "ISO-P",
+      "eval_time_utc": "2026-06-15T08:30:00+08:00",
+      "candidate_logits": {
+        "CNMG120408-PM::GC4325": 4.2,
+        "CNMG120408-PM::YBC251": 2.9,
+        "CNMG120408-PM::GC1125": 1.1
+      },
+      "relevance": {
+        "CNMG120408-PM::GC4325": 3,
+        "CNMG120408-PM::YBC251": 1
+      }
+    },
+    {
+      "query_id": "pipe-slang-radius-02",
+      "bucket": "slang_rewrite",
+      "raw_query": "80度菱形 0.4刀尖 精车 紫皮",
+      "cut_mode": "CONTINUOUS",
+      "workpiece_group": "ISO-M",
+      "eval_time_utc": "2026-08-20T14:00:00+08:00",
+      "candidate_logits": {
+        "CNMG120404-MF::KC5010": 4.6,
+        "CNMG120404-MF::GC1125": 2.1
+      },
+      "relevance": {
+        "CNMG120404-MF::KC5010": 2
+      }
+    },
+    {
+      "query_id": "pipe-empty-rel-03",
+      "bucket": "unlabeled_or_negative",
+      "raw_query": "家用厨房菜刀 磨刀石 砧板",
+      "cut_mode": "CONTINUOUS",
+      "workpiece_group": "UNKNOWN",
+      "eval_time_utc": "2026-08-20T14:05:00Z",
+      "candidate_logits": {
+        "CNMG120408-PM::GC4325": -498.0,
+        "WNMG080408-MF::GC1125": -499.2
+      },
+      "relevance": {}
+    }
+  ]
+}

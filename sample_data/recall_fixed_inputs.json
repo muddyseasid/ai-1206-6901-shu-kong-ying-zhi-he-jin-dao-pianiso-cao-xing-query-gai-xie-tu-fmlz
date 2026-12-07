@@ -1,0 +1,30 @@
+{
+  "description": "发版/回滚召回一致性守卫使用的固定输入集（同输入跨换版结果须可复现）",
+  "fixed_inputs": [
+    {
+      "request_id": "fixed-iso-grade-01",
+      "raw_query": "CNMG120408-PM 黄皮",
+      "cut_mode": "CONTINUOUS",
+      "workpiece_group": "ISO-P",
+      "eval_time_utc": "2026-06-15T00:00:00Z"
+    },
+    {
+      "request_id": "fixed-slang-radius-02",
+      "raw_query": "80度菱形 0.4刀尖 精车",
+      "cut_mode": "CONTINUOUS",
+      "workpiece_group": "ISO-P",
+      "eval_time_utc": "2026-06-15T00:00:00Z"
+    },
+    {
+      "request_id": "fixed-brittle-block-03",
+      "raw_query": "WNMG080408-MF 黑陶瓷 断续切削",
+      "cut_mode": "INTERRUPTED",
+      "workpiece_group": "ISO-K",
+      "eval_time_utc": "2026-06-15T12:00:00Z",
+      "candidate_logits": {
+        "WNMG080408-MF::CC650": 5.1,
+        "WNMG080408-MF::GC1125": 2.0
+      }
+    }
+  ]
+}

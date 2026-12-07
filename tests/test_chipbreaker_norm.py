@@ -73,6 +73,34 @@ class TestChipbreakerNorm(unittest.TestCase):
         self.assertEqual(spec_slang.source_kind, "SLANG_INFERRED")
         self.assertEqual(spec_slang.shape_code, "C")
 
+    def test_slang_only_nose_radius_and_duty_drive_matching(self) -> None:
+        # "刀尖0.8" ordering: explicitly written radius must replace the 0.8 default and drive duty.
+        lex_a = self.lexer.lex("80度菱形 刀尖0.8 粗车")
+        spec_a, hint_a = self.norm.normalize_from_tokens(lex_a.tokens, lex_a.normalized_query)
+        assert spec_a is not None
+        self.assertEqual(spec_a.source_kind, "SLANG_INFERRED")
+        self.assertAlmostEqual(spec_a.nose_radius_mm, 0.8, places=2)
+        self.assertEqual(spec_a.duty_class, ChipbreakerDuty.ROUGHING)
+        self.assertEqual(spec_a.canonical_code, "CNMG120408-PR")
+        self.assertIn("SLANG_NOSE_RADIUS_APPLIED", spec_a.warnings)
+        self.assertAlmostEqual(hint_a.nose_radius_mm, 0.8, places=2)
+
+        # "0.4刀尖" number-first ordering must also be recognized and switch radius code to 04.
+        lex_b = self.lexer.lex("80度菱形 0.4刀尖 精车")
+        spec_b, hint_b = self.norm.normalize_from_tokens(lex_b.tokens, lex_b.normalized_query)
+        assert spec_b is not None
+        self.assertAlmostEqual(spec_b.nose_radius_mm, 0.4, places=2)
+        self.assertEqual(spec_b.duty_class, ChipbreakerDuty.FINISHING)
+        self.assertEqual(spec_b.canonical_code, "CNMG120404-MF")
+        self.assertAlmostEqual(hint_b.nose_radius_mm, 0.4, places=2)
+
+        # Slang duty without explicit radius still overrides the default medium chipbreaker.
+        lex_c = self.lexer.lex("80度菱形 粗车")
+        spec_c, _ = self.norm.normalize_from_tokens(lex_c.tokens, lex_c.normalized_query)
+        assert spec_c is not None
+        self.assertEqual(spec_c.canonical_code, "CNMG120408-PR")
+        self.assertEqual(spec_c.duty_class, ChipbreakerDuty.ROUGHING)
+
     def test_invalid_thickness_and_malformed_iso_code_rejected(self) -> None:
         with self.assertRaises(GeometryValidationError) as ctx_fmt:
             self.norm.normalize_iso_code("NOT-AN-ISO")
